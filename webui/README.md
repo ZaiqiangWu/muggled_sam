@@ -79,12 +79,12 @@ exactly like in the script:
    configured, otherwise a tarfile of PNGs), and **Clear Buffer** wipes them.
 6. **Upload video dir** (right of Open/Save/Close): opens a local folder
    picker (folders only, Chromium `showDirectoryPicker`, `webkitdirectory`
-   input fallback), filters the folder's contents to video files
-   (recursively, same extension list as the Open dialog, non-video files are
-   skipped), and uploads them — preserving the folder's internal structure —
-   to `./videos/<picked folder name>/` on the server. A progress dialog shows
-   per-file progress and supports Cancel (an interrupted file is not kept).
-   Afterwards use **Open** and browse into `videos/` to pick an uploaded clip.
+   input fallback), then uploads the top-level video files to
+   `./videos/<picked folder name>/` on the server. It skips subfolders and
+   filenames beginning with `.`. The collapsible progress panel in the bottom
+   right shows the current file and offers **Cancel**. You can keep using
+   either tab during the upload. To open an uploaded clip, click **Open** and
+   browse into `videos/`.
 7. **Save** (or `g`) writes `./tracking_states/<video_stem>.pt` with the
    tracking state of every buffer that has prompts (plus their text
    prompts).

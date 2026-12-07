@@ -868,6 +868,7 @@ function getDeviceDefault() {
 const TOOLS = ["hover", "box", "fg", "bg"];
 
 document.addEventListener("keydown", (evt) => {
+  if ($("upload-panel").contains(evt.target)) return;
   // The repair picker owns its playback, A/D/S and arrow keys while it is open. Let its
   // later listener handle them instead of changing authoring tools/buffers.
   const repairDialogOpen = (state.segRepairPick ||
@@ -997,9 +998,10 @@ const UPLOAD_VIDEO_EXTS = new Set([
   ".wmv", ".flv", ".3gp", ".3g2", ".asf", ".ogv", ".ts", ".mxf",
 ]);
 
-let uploadCtx = null;  // { cancelled: bool, xhr: XMLHttpRequest|null }
+let uploadCtx = null;
 
 function isUploadVideo(name) {
+  if (name.startsWith(".")) return false;
   const dot = name.lastIndexOf(".");
   return dot > 0 && UPLOAD_VIDEO_EXTS.has(name.slice(dot).toLowerCase());
 }
@@ -1014,7 +1016,8 @@ function fmtBytes(num) {
 function setUploadProgress(frac, statusText) {
   const f = Math.max(0, Math.min(1, frac));
   $("upload-progress-fill").style.width = (f * 100).toFixed(1) + "%";
-  if (statusText) $("upload-status").textContent = statusText;
+  const status = $("upload-status");
+  if (status.textContent !== statusText) status.textContent = statusText;
 }
 
 function uploadFile(dirName, relPath, file, onProgress) {
@@ -1046,21 +1049,20 @@ function uploadFile(dirName, relPath, file, onProgress) {
 
 // Top level only: subfolders (and everything inside them) are ignored so
 // huge nested trees never block the upload. Cancellable via uploadCtx.
-async function walkUploadDir(handle, out) {
+async function scanUploadDir(handle) {
+  const items = [];
   let scanned = 0;
   for await (const entry of handle.values()) {
-    if (uploadCtx && uploadCtx.cancelled) return;
+    if (uploadCtx.cancelled) break;
     scanned += 1;
     if (entry.kind === "file" && isUploadVideo(entry.name)) {
       setUploadProgress(0, `Scanning ... ${scanned} entries: reading ${entry.name}`);
-      out.push({ rel: entry.name, file: await entry.getFile() });
+      items.push({ rel: entry.name, file: await entry.getFile() });
     }
-    setUploadProgress(0, `Scanning ... ${scanned} top-level entries, ${out.length} video file(s) found`);
   }
+  return items;
 }
 
-// Modal: list files that already exist on the server; resolve with
-// "overwrite" or "skip" (applied to all listed files).
 function askConflict(existing) {
   return new Promise((resolve) => {
     const list = $("conflict-list");
@@ -1070,51 +1072,55 @@ function askConflict(existing) {
       div.textContent = rel;
       list.appendChild(div);
     }
-    $("conflict-dialog").style.display = "flex";
     const done = (action) => {
-      $("conflict-dialog").style.display = "none";
+      $("upload-conflict").hidden = true;
       $("btn-conflict-overwrite").onclick = null;
       $("btn-conflict-skip").onclick = null;
+      uploadCtx.cancelConflict = null;
       resolve(action);
     };
     $("btn-conflict-overwrite").onclick = () => done("overwrite");
     $("btn-conflict-skip").onclick = () => done("skip");
+    uploadCtx.cancelConflict = () => done("cancel");
+    $("upload-conflict").hidden = false;
+    setUploadProgress(0, "Choose whether to overwrite or skip existing files");
   });
 }
 
-async function startUpload(dirName, items) {
-  if (!items.length) {
-    $("upload-dialog").style.display = "none";
-    uploadCtx = null;
-    toast("No video files found in the selected folder", true);
-    $("btn-upload-dir").disabled = false;
-    return;
-  }
-  uploadCtx = { cancelled: false, xhr: null };
+async function startUpload(dirName, getItems) {
+  uploadCtx = { cancelled: false, xhr: null, cancelConflict: null };
   $("btn-upload-dir").disabled = true;
-  $("upload-dialog").style.display = "flex";
+  $("upload-panel").open = true;
+  $("upload-panel").hidden = false;
+  $("btn-upload-cancel").hidden = false;
   $("btn-upload-cancel").disabled = false;
-  $("btn-upload-close").disabled = true;
+  $("btn-upload-close").hidden = true;
   $("upload-dest").textContent = `-> videos/${dirName}`;
   let skippedCount = 0;
   try {
+    setUploadProgress(0, `Scanning ${dirName} (top level only) ...`);
+    const items = await getItems();
+    if (uploadCtx.cancelled) return;
+    if (!items.length) {
+      $("upload-panel").hidden = true;
+      toast("No video files found in the selected folder", true);
+      return;
+    }
     // Ask the server which of these files already exist and let the user
     // choose overwrite vs. skip before anything is written.
     setUploadProgress(0, `Checking ${items.length} file(s) for existing files ...`);
     let toUpload = items;
     const check = await api("/api/upload_check",
       { method: "POST", body: { name: dirName, files: items.map((it) => it.rel) } });
+    if (uploadCtx.cancelled) return;
     if (check.existing && check.existing.length) {
       const action = await askConflict(check.existing);
+      if (uploadCtx.cancelled) return;
       if (action === "skip") {
         const skipSet = new Set(check.existing);
         skippedCount = check.existing.length;
         toUpload = items.filter((it) => !skipSet.has(it.rel));
       }
-    }
-    if (uploadCtx.cancelled) {  // Cancel clicked while checking
-      setUploadProgress(0, "Cancelled (nothing was uploaded)");
-      return;
     }
     if (!toUpload.length) {
       setUploadProgress(1, `Skipped ${skippedCount} existing file(s) - nothing uploaded`);
@@ -1125,6 +1131,7 @@ async function startUpload(dirName, items) {
     await api("/api/upload_dir", { method: "POST", body: { name: dirName } });
     let doneBytes = 0;
     for (let i = 0; i < toUpload.length; i++) {
+      if (uploadCtx.cancelled) return;
       const it = toUpload[i];
       const before = doneBytes;
       await uploadFile(dirName, it.rel, it.file, (loaded) =>
@@ -1138,14 +1145,11 @@ async function startUpload(dirName, items) {
       (skippedCount ? `, ${skippedCount} skipped (existing)` : "") +
       ` -> videos/${dirName}`);
   } catch (err) {
-    setUploadProgress(0, uploadCtx.cancelled
-      ? "Cancelled (incomplete files were not kept on the server)"
-      : "Failed: " + err.message);
+    if (!uploadCtx.cancelled) setUploadProgress(0, "Failed: " + err.message);
   } finally {
-    // Runs on every exit path (done, all skipped, cancelled, error) so the
-    // dialog can always be closed and the button re-enabled.
-    $("btn-upload-cancel").disabled = true;
-    $("btn-upload-close").disabled = false;
+    uploadCtx = null;
+    $("btn-upload-cancel").hidden = true;
+    $("btn-upload-close").hidden = false;
     $("btn-upload-dir").disabled = false;
   }
 }
@@ -1165,23 +1169,7 @@ async function pickUploadDir() {
         }
         throw err;
       }
-      // Show the progress dialog while scanning so a slow folder listing is
-      // visible and can be cancelled instead of looking like a hang.
-      uploadCtx = { cancelled: false, xhr: null };
-      $("upload-dialog").style.display = "flex";
-      $("btn-upload-cancel").disabled = false;
-      $("btn-upload-close").disabled = true;
-      $("upload-dest").textContent = `-> videos/${root.name}`;
-      setUploadProgress(0, `Scanning ${root.name} (top level only) ...`);
-      const items = [];
-      await walkUploadDir(root, items);
-      if (uploadCtx.cancelled) {
-        $("upload-dialog").style.display = "none";
-        uploadCtx = null;
-        btn.disabled = false;
-        return;
-      }
-      await startUpload(root.name, items);
+      await startUpload(root.name, () => scanUploadDir(root));
     } else {
       // non-Chromium fallback: webkitdirectory file input. Note: the browser
       // itself enumerates the whole tree before the change event fires, so
@@ -2925,16 +2913,18 @@ function wire() {
     const items = files
       .filter((f) => f.webkitRelativePath === dirName + "/" + f.name && isUploadVideo(f.name))
       .map((f) => ({ rel: f.name, file: f }));
-    startUpload(dirName, items).catch((e) => toast(e.message, true));
+    startUpload(dirName, () => items).catch((e) => toast(e.message, true));
   });
   $("btn-upload-cancel").onclick = () => {
     if (!uploadCtx || uploadCtx.cancelled) return;
     uploadCtx.cancelled = true;
-    if (uploadCtx.xhr) uploadCtx.xhr.abort();
+    $("btn-upload-cancel").disabled = true;
+    setUploadProgress(0, "Upload cancelled");
+    uploadCtx.cancelConflict?.();
+    uploadCtx.xhr?.abort();
   };
   $("btn-upload-close").onclick = () => {
-    $("upload-dialog").style.display = "none";
-    uploadCtx = null;
+    $("upload-panel").hidden = true;
   };
 
   // playback

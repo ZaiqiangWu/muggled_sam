@@ -278,7 +278,30 @@ input[type="range"] { width: 100%; }
 .modal-card h2 { margin: 0; font-size: 15px; }
 .modal-actions { justify-content: flex-end; }
 
-/* upload progress bar */
+/* ---------- upload panel ---------- */
+#upload-panel {
+  position: fixed;
+  right: 10px;
+  bottom: 10px;
+  z-index: 40;
+  width: min(380px, calc(100vw - 20px));
+  max-height: calc(100vh - 20px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 3px 14px rgba(0,0,0,0.4);
+}
+#upload-panel summary { padding: 10px; cursor: pointer; }
+#upload-status { margin-left: 4px; }
+.upload-details { display: grid; gap: 8px; padding: 0 10px 10px; }
+#conflict-list {
+  max-height: 100px;
+  overflow-y: auto;
+  margin: 6px 0;
+  line-height: 1.5;
+}
 #upload-progress-bar {
   height: 10px;
   background: var(--panel2);
