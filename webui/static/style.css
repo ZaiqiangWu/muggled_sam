@@ -173,8 +173,19 @@ html, body {
 /* ---------- buttons & rows ---------- */
 .row { display: flex; gap: 6px; align-items: center; }
 .row.wrap { flex-wrap: wrap; }
+.buffer-row {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  overflow-x: auto;
+}
 .buffer-row:not(:empty) { margin-bottom: 6px; }
-.buffer-row button { min-width: 70px; padding-inline: 4px; font-size: 12px; }
+.buffer-row button {
+  flex: 0 0 calc((100% - 12px) / 4);
+  min-width: 0;
+  padding-inline: 2px;
+  font-size: 12px;
+}
 .spacer { flex: 1; }
 
 button {
