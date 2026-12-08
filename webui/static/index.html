@@ -317,7 +317,7 @@
 
   <!-- Upload progress stays visible across both views. -->
   <details id="upload-panel" hidden open>
-    <summary>Video upload <span id="upload-status" class="hint" role="status"></span></summary>
+    <summary>Video upload <span id="upload-queue-count" class="hint"></span> <span id="upload-status" class="hint" role="status"></span></summary>
     <div class="upload-details">
       <div id="upload-progress-bar"><div id="upload-progress-fill"></div></div>
       <div id="upload-conflict" hidden>
@@ -331,9 +331,10 @@
       <div class="row modal-actions">
         <span id="upload-dest" class="hint"></span>
         <span class="spacer"></span>
-        <button id="btn-upload-cancel">Cancel</button>
+        <button id="btn-upload-cancel">Cancel current</button>
         <button id="btn-upload-close" class="primary" hidden>Close</button>
       </div>
+      <ol id="upload-queue" aria-label="Queued folders" hidden></ol>
     </div>
   </details>
 

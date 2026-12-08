@@ -298,6 +298,9 @@ input[type="range"] { width: 100%; }
 #upload-panel summary { padding: 10px; cursor: pointer; }
 #upload-status { margin-left: 4px; }
 .upload-details { display: grid; gap: 8px; padding: 0 10px 10px; }
+#upload-queue { max-height: 130px; overflow: auto; margin: 0; padding-inline-start: 24px; }
+#upload-queue li + li { margin-top: 4px; }
+#upload-queue .row { justify-content: space-between; }
 #conflict-list {
   max-height: 100px;
   overflow-y: auto;

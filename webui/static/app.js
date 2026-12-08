@@ -1004,6 +1004,7 @@ const UPLOAD_VIDEO_EXTS = new Set([
 ]);
 
 let uploadCtx = null;
+const uploadQueue = [];
 
 function isUploadVideo(name) {
   if (name.startsWith(".")) return false;
@@ -1026,16 +1027,17 @@ function setUploadProgress(frac, statusText) {
 }
 
 function uploadFile(dirName, relPath, file, onProgress) {
+  const ctx = uploadCtx;
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    uploadCtx.xhr = xhr;
+    ctx.xhr = xhr;
     xhr.open("POST", "/api/upload_file");
     xhr.setRequestHeader("X-Upload-Dir", dirName);
     xhr.setRequestHeader("X-Upload-RelPath", relPath);
     xhr.responseType = "text";
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded); };
+    xhr.upload.onprogress = (e) => { if (!ctx.cancelled && e.lengthComputable) onProgress(e.loaded); };
     xhr.onload = () => {
-      uploadCtx.xhr = null;
+      ctx.xhr = null;
       if (xhr.status >= 200 && xhr.status < 300) {
         let data = {};
         try { data = JSON.parse(xhr.responseText); } catch (err) {}
@@ -1046,8 +1048,8 @@ function uploadFile(dirName, relPath, file, onProgress) {
         reject(new Error(msg));
       }
     };
-    xhr.onerror = () => { uploadCtx.xhr = null; reject(new Error("Network error during upload")); };
-    xhr.onabort = () => { uploadCtx.xhr = null; reject(new Error("Upload cancelled")); };
+    xhr.onerror = () => { ctx.xhr = null; reject(new Error("Network error during upload")); };
+    xhr.onabort = () => { ctx.xhr = null; reject(new Error("Upload cancelled")); };
     xhr.send(file);
   });
 }
@@ -1092,14 +1094,62 @@ function askConflict(existing) {
   });
 }
 
+function renderUploadQueue() {
+  const list = $("upload-queue");
+  $("upload-queue-count").textContent = uploadQueue.length ? `(${uploadQueue.length} queued)` : "";
+  list.hidden = !uploadQueue.length;
+  list.replaceChildren(...uploadQueue.map((task) => {
+    const item = document.createElement("li");
+    const row = document.createElement("div");
+    row.className = "row";
+    const name = document.createElement("span");
+    name.textContent = task.dirName;
+    const remove = document.createElement("button");
+    remove.textContent = "Remove";
+    remove.setAttribute("aria-label", `Remove ${task.dirName} from the upload queue`);
+    remove.onclick = () => {
+      const index = uploadQueue.indexOf(task);
+      if (index < 0) return;
+      uploadQueue.splice(index, 1);
+      renderUploadQueue();
+    };
+    row.append(name, remove);
+    item.appendChild(row);
+    return item;
+  }));
+}
+
+function enqueueUpload(dirName, getItems) {
+  uploadQueue.push({ dirName, getItems });
+  if (uploadCtx) {
+    renderUploadQueue();
+    return;
+  }
+  drainUploadQueue().catch((err) => toast(err.message, true));
+}
+
+async function drainUploadQueue() {
+  const panel = $("upload-panel");
+  panel.open = true;
+  panel.hidden = false;
+  $("btn-upload-close").hidden = true;
+  $("btn-upload-cancel").hidden = false;
+  try {
+    while (uploadQueue.length) {
+      const { dirName, getItems } = uploadQueue.shift();
+      renderUploadQueue();
+      await startUpload(dirName, getItems);
+    }
+  } finally {
+    uploadCtx = null;
+    $("btn-upload-cancel").hidden = true;
+    $("btn-upload-close").hidden = false;
+  }
+}
+
 async function startUpload(dirName, getItems) {
   uploadCtx = { cancelled: false, xhr: null, cancelConflict: null };
-  $("btn-upload-dir").disabled = true;
-  $("upload-panel").open = true;
-  $("upload-panel").hidden = false;
-  $("btn-upload-cancel").hidden = false;
   $("btn-upload-cancel").disabled = false;
-  $("btn-upload-close").hidden = true;
   $("upload-dest").textContent = `-> videos/${dirName}`;
   let skippedCount = 0;
   try {
@@ -1107,8 +1157,9 @@ async function startUpload(dirName, getItems) {
     const items = await getItems();
     if (uploadCtx.cancelled) return;
     if (!items.length) {
-      $("upload-panel").hidden = true;
-      toast("No video files found in the selected folder", true);
+      const message = `No video files found in ${dirName}`;
+      setUploadProgress(0, message);
+      if (uploadQueue.length) toast(message, true);
       return;
     }
     // Ask the server which of these files already exist and let the user
@@ -1150,12 +1201,11 @@ async function startUpload(dirName, getItems) {
       (skippedCount ? `, ${skippedCount} skipped (existing)` : "") +
       ` -> videos/${dirName}`);
   } catch (err) {
-    if (!uploadCtx.cancelled) setUploadProgress(0, "Failed: " + err.message);
-  } finally {
-    uploadCtx = null;
-    $("btn-upload-cancel").hidden = true;
-    $("btn-upload-close").hidden = false;
-    $("btn-upload-dir").disabled = false;
+    if (!uploadCtx.cancelled) {
+      const message = `${dirName} failed: ${err.message}`;
+      setUploadProgress(0, message);
+      if (uploadQueue.length) toast(message, true);
+    }
   }
 }
 
@@ -1164,27 +1214,18 @@ async function pickUploadDir() {
   btn.disabled = true;
   try {
     if (typeof window.showDirectoryPicker === "function") {
-      let root;
-      try {
-        root = await window.showDirectoryPicker();
-      } catch (err) {
-        if (err && err.name === "AbortError") {  // user closed the picker
-          btn.disabled = false;
-          return;
-        }
-        throw err;
-      }
-      await startUpload(root.name, () => scanUploadDir(root));
+      const root = await window.showDirectoryPicker();
+      enqueueUpload(root.name, () => scanUploadDir(root));
     } else {
       // non-Chromium fallback: webkitdirectory file input. Note: the browser
       // itself enumerates the whole tree before the change event fires, so
       // subfolders cannot be skipped on this path.
-      btn.disabled = false;
       $("upload-dir-input").click();
     }
   } catch (err) {
+    if (err.name !== "AbortError") toast(err.message, true);
+  } finally {
     btn.disabled = false;
-    toast(err.message, true);
   }
 }
 
@@ -2915,10 +2956,9 @@ function wire() {
     evt.target.value = "";
     if (!files.length) return;
     const dirName = files[0].webkitRelativePath.split("/")[0];
-    const items = files
+    enqueueUpload(dirName, () => files
       .filter((f) => f.webkitRelativePath === dirName + "/" + f.name && isUploadVideo(f.name))
-      .map((f) => ({ rel: f.name, file: f }));
-    startUpload(dirName, () => items).catch((e) => toast(e.message, true));
+      .map((f) => ({ rel: f.name, file: f })));
   });
   $("btn-upload-cancel").onclick = () => {
     if (!uploadCtx || uploadCtx.cancelled) return;

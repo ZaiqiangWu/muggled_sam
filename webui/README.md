@@ -84,9 +84,12 @@ exactly like in the script:
    input fallback), then uploads the top-level video files to
    `./videos/<picked folder name>/` on the server. It skips subfolders and
    filenames beginning with `.`. The collapsible progress panel in the bottom
-   right shows the current file and offers **Cancel**. You can keep using
-   either tab during the upload. To open an uploaded clip, click **Open** and
-   browse into `videos/`.
+   right shows the current file and any queued folders. Click **Upload video
+   dir** again to add a folder while an upload is running. Folders upload one
+   at a time in the order they were added. Use **Cancel current** to stop the
+   active folder or **Remove** to take a waiting folder out of the queue. You
+   can keep using either tab during the upload. To open an uploaded clip,
+   click **Open** and browse into `videos/`.
 7. **Save** (or `g`) writes `./tracking_states/<video_stem>.pt` with the
    tracking state of every buffer that has prompts, including text prompts
    and which buffers are marked Exclude.
