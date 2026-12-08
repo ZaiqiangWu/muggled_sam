@@ -45,14 +45,16 @@ import re
 import sys
 import shutil
 import tarfile
+import tempfile
 import threading
 import time
 import traceback
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 # Make the `muggled_sam` package (repo root = parent of this folder) importable
 _REPO_ROOT = osp.dirname(osp.dirname(osp.abspath(__file__)))
@@ -131,8 +133,8 @@ UPLOAD_ROOT = osp.join(_REPO_ROOT, "videos")
 _UPLOAD_LOCK = threading.Lock()
 # Mask preview / accept layout (mirrors check_generated_masks.py, but the
 # generated frames stay in generated_mask_videos/ until Accept is pressed):
-#   generated mask frames : <repo>/generated_mask_videos/<video_stem>/*.png
-#   preview mp4           : <repo>/generated_mask_videos/<video_stem>_mask.mp4
+#   generated mask frames : <repo>/generated_mask_videos/.jobs/<artifact_id>/frames/*.png
+#   preview mp4           : <repo>/generated_mask_videos/.jobs/<artifact_id>/preview.mp4
 #   accepted frames       : <repo>/videos/<garment>/<video_stem>/*.png
 MASK_PNG_ROOT = osp.join(_REPO_ROOT, "generated_mask_videos")
 VIDEOS_DEST_ROOT = osp.join(_REPO_ROOT, "videos")
@@ -1703,6 +1705,8 @@ class SegJob:
         # Accepted repair PNG overrides exist that are newer than preview_mp4.
         self.preview_needs_regen = False
         self.accepted = False
+        self.artifact_id = uuid4().hex
+        self.repair_storage_key = self.artifact_id
         # Frame repair state (finished jobs only): re-track a flawed frame
         # range seeded from an adjacent frame's mask. Repaired frames are
         # staged (under .repair_staging/<job_id>/) and encoded into a
@@ -1717,8 +1721,7 @@ class SegJob:
         self.repair_clips = []
         self.repair_active_clip = None  # clip index while one is being applied
         self.repair_phase = None        # human-readable stage while accepting
-        # Serializes repair workers with deletion so a cancelled worker cannot
-        # recreate files after Delete has removed them.
+        # Serializes preview/repair writes and deletion for this job.
         self._repair_io_lock = threading.Lock()
 
     def request_cancel(self):
@@ -1732,13 +1735,16 @@ class SegJob:
         """Results folder name for this job (video file name without extension)."""
         return osp.splitext(osp.basename(self.video_path))[0]
 
+    def preview_dir(self):
+        return osp.join(MASK_PNG_ROOT, ".jobs", self.artifact_id)
+
     def preview_png_dir(self):
         """Where Preview generates the rgba mask frames (before Accept)."""
-        return osp.join(MASK_PNG_ROOT, self.mask_name())
+        return osp.join(self.preview_dir(), "frames")
 
     def preview_mp4_path(self):
         """White-background mask preview video written by Preview."""
-        return osp.join(MASK_PNG_ROOT, self.mask_name() + "_mask.mp4")
+        return osp.join(self.preview_dir(), "preview.mp4")
 
     def accept_dest_dir(self):
         """Where Accept moves the frames: ./videos/<garment>/<mask_name>/."""
@@ -1747,30 +1753,28 @@ class SegJob:
 
     def repair_staging_dir(self):
         """Staging area for a pending frame repair (per-object + merged frames)."""
-        return osp.join(MASK_PNG_ROOT, ".repair_staging", self.job_id)
+        return osp.join(MASK_PNG_ROOT, ".repair_staging", self.repair_storage_key)
 
     def repair_clip_mp4_path(self, clip_index):
         """Preview video for one pending repair clip (originals untouched)."""
-        return osp.join(
-            MASK_PNG_ROOT, f"{self.mask_name()}_repaired_mask_c{clip_index}.mp4"
-        )
+        return osp.join(self.preview_dir(), f"repair-{clip_index}.mp4")
 
     def repair_mp4_paths(self):
         """All leftover repair-clip preview videos for this job."""
-        if not osp.isdir(MASK_PNG_ROOT):
+        folder = self.preview_dir()
+        if not osp.isdir(folder):
             return []
-        prefix = self.mask_name() + "_repaired_mask_c"
         return [
-            osp.join(MASK_PNG_ROOT, n)
-            for n in os.listdir(MASK_PNG_ROOT)
-            if n.startswith(prefix) and n.endswith(".mp4")
+            osp.join(folder, n)
+            for n in os.listdir(folder)
+            if n.startswith("repair-") and n.endswith(".mp4")
         ]
 
     def repair_overrides_dir(self):
         """Accepted repaired preview frames, kept so that a later Preview
         regeneration (which re-extracts the result tars, possibly stale
         because a repair skipped the tar rewrite) re-applies the repairs."""
-        return osp.join(MASK_PNG_ROOT, ".repair_overrides", self.job_id)
+        return osp.join(MASK_PNG_ROOT, ".repair_overrides", self.repair_storage_key)
 
     def _repair_load_meta(self):
         """Fill repair_clips from the staging metadata (e.g. after a server
@@ -1850,11 +1854,11 @@ class SegJob:
         repair_clips = []
         if self.status == "done":
             has_tars = any(osp.isfile(p) for p in self.tar_result_paths())
-            accepted = osp.isdir(self.accept_dest_dir())
+            accepted = self.accepted and osp.isdir(self.accept_dest_dir())
             # "queued" and "generating" are live worker states: keep them as
             # is. Otherwise derive the state from what exists on disk.
             if preview_status not in ("generating", "queued"):
-                if osp.isfile(self.preview_mp4_path()):
+                if preview_status != "error" and osp.isfile(self.preview_mp4_path()):
                     preview_status = "ready"
                     preview_url = f"/api/seg/preview_video?job_id={self.job_id}"
                 elif preview_status != "error":
@@ -1947,6 +1951,9 @@ class SegJob:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "preview_needs_regen": self.preview_needs_regen,
+            "artifact_id": self.artifact_id,
+            "repair_storage_key": self.repair_storage_key,
+            "accepted": self.accepted,
         }
 
 
@@ -2009,6 +2016,7 @@ class SegmentationQueue:
             traceback.print_exc()
             return
         restored = []
+        legacy_acceptance = []
         for d in entries:
             if not isinstance(d, dict) or not d.get("job_id"):
                 continue
@@ -2037,6 +2045,15 @@ class SegmentationQueue:
             job.started_at = d.get("started_at")
             job.finished_at = d.get("finished_at")
             job.preview_needs_regen = bool(d.get("preview_needs_regen", False))
+            artifact_id = d.get("artifact_id")
+            if not artifact_id:
+                # Legacy MP4s were shared by basename, so rebuild from the job's
+                # own tars. Its repair PNGs already lived in a per-job directory.
+                identity = json.dumps([job.job_id, job.video_path, d.get("created_at")])
+                artifact_id = uuid5(NAMESPACE_URL, identity).hex
+            job.artifact_id = artifact_id
+            job.repair_storage_key = d.get("repair_storage_key", job.job_id)
+            job.accepted = bool(d.get("accepted", False))
             if job.status in ("queued", "running"):
                 # the server went away while the job was still active
                 job.status = "cancelled"
@@ -2046,8 +2063,14 @@ class SegmentationQueue:
             if job.status not in ("done", "error", "cancelled"):
                 continue
             restored.append(job)
+            if job.status == "done" and "accepted" not in d:
+                legacy_acceptance.append(job)
         if not restored:
             return
+        destinations = Counter(job.accept_dest_dir() for job in restored if job.status == "done")
+        for job in legacy_acceptance:
+            dest = job.accept_dest_dir()
+            job.accepted = destinations[dest] == 1 and osp.isdir(dest)
         restored.sort(key=lambda j: (j.created_at, j.job_id))
         with self._lock:
             self._jobs = restored + self._jobs
@@ -2354,7 +2377,7 @@ class SegmentationQueue:
 
     # ------------------------------------------------------------- mask preview / accept / delete
     # 追加要求2: mirrors check_generated_masks.py, but keeps the generated
-    # rgba frames in ./generated_mask_videos/<mask_name>/ until Accept moves
+    # rgba frames in each job's preview directory until Accept moves
     # them to ./videos/<garment>/<mask_name>/.
 
     def get_job(self, job_id):
@@ -2430,13 +2453,18 @@ class SegmentationQueue:
                 job.preview_progress = 0.0
                 self._preview_active_job = job.job_id
             try:
-                self._generate_preview(job)
-                with self._lock:
-                    if job.preview_status == "generating":
-                        job.preview_status = "ready"
-                        job.preview_progress = 1.0
-                        job.preview_needs_regen = False
-                        self._persist_finished()
+                with job._repair_io_lock:
+                    if job.cancel_requested():
+                        continue
+                    self._generate_preview(job)
+                    with self._lock:
+                        if job.preview_status == "generating":
+                            job.preview_status = "ready"
+                            job.preview_progress = 1.0
+                            job.preview_needs_regen = False
+                            self._persist_finished()
+            except RepairCancelled:
+                continue
             except Exception as err:  # noqa: BLE001
                 with self._lock:
                     if job.preview_status == "generating":
@@ -2467,22 +2495,17 @@ class SegmentationQueue:
         return frame
 
     def _generate_preview(self, job):
-        """Extract the job's tars, merge per-object masks into rgba pngs under
-        ./generated_mask_videos/<mask_name>/, then encode the white-background
-        preview mp4 ./generated_mask_videos/<mask_name>_mask.mp4."""
+        """Build the preview in a fresh workspace and publish it after encoding."""
         result_paths = job.tar_result_paths()
         for path in result_paths:
             if self._tar_obj_index(path) in job.exclusion_buffers and not osp.isfile(path):
                 raise ValueError(f"Missing Exclude buffer result: {osp.basename(path)}")
         tars = sorted((p for p in result_paths if osp.isfile(p)), key=osp.basename)
-        png_dir = job.preview_png_dir()
-        out_mp4 = job.preview_mp4_path()
-        os.makedirs(MASK_PNG_ROOT, exist_ok=True)
-        tmp_root = osp.join(MASK_PNG_ROOT, ".tmp_extract", job.job_id)
-        if osp.isdir(tmp_root):
-            shutil.rmtree(tmp_root, ignore_errors=True)
-        os.makedirs(tmp_root, exist_ok=True)
-        try:
+        preview_dir = job.preview_dir()
+        os.makedirs(preview_dir, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="build-", dir=preview_dir, ignore_cleanup_errors=True) as tmp_root:
+            staged_frames = osp.join(tmp_root, "frames")
+            os.mkdir(staged_frames)
             # 1) extract every tar into its own folder (progress 0.00 -> 0.08)
             layers = []
             for i, tar_path in enumerate(tars):
@@ -2509,14 +2532,9 @@ class SegmentationQueue:
             if not names:
                 raise ValueError("No png frames found inside the tar file(s)")
 
-            # wipe stale generated frames, then write the (merged) set
-            if osp.isdir(png_dir):
-                shutil.rmtree(png_dir, ignore_errors=True)
-            os.makedirs(png_dir, exist_ok=True)
-
             if len(layers) == 1 and includes:
                 for name, path in includes[0].items():
-                    shutil.move(path, osp.join(png_dir, name))
+                    os.replace(path, osp.join(staged_frames, name))
                 self._set_preview_progress(job, 0.55)
             else:
                 done = {"n": 0}
@@ -2528,7 +2546,7 @@ class SegmentationQueue:
                         for idx, frames in layers if name in frames
                     ]
                     frame = self._compose_preview_frame(frame_layers, job.exclusion_buffers)
-                    if not cv2.imwrite(osp.join(png_dir, name), frame):
+                    if not cv2.imwrite(osp.join(staged_frames, name), frame):
                         raise ValueError(f"Failed to write mask frame {name}")
                     with done_lock:
                         done["n"] += 1
@@ -2538,26 +2556,49 @@ class SegmentationQueue:
 
                 with ThreadPoolExecutor(max_workers=8) as pool:
                     list(pool.map(merge_frame, names))
-        finally:
-            shutil.rmtree(tmp_root, ignore_errors=True)
 
-        # re-apply accepted frame repairs: the result tars may be stale when
-        # a repair was accepted without rewriting them
-        overrides_dir = job.repair_overrides_dir()
-        if osp.isdir(overrides_dir):
-            for name in os.listdir(overrides_dir):
-                if name.lower().endswith(".png"):
-                    shutil.copyfile(
-                        osp.join(overrides_dir, name), osp.join(png_dir, name)
-                    )
+            # Accepted repairs replace matching frames without adding frames.
+            frame_paths = [osp.join(staged_frames, name) for name in names]
+            overrides_dir = job.repair_overrides_dir()
+            if osp.isdir(overrides_dir):
+                for name, path in zip(names, frame_paths):
+                    repaired = osp.join(overrides_dir, name)
+                    if osp.isfile(repaired):
+                        shutil.copyfile(repaired, path)
 
-        frame_paths = sorted(
-            osp.join(png_dir, n) for n in os.listdir(png_dir)
-            if n.lower().endswith(".png")
-        )
-        if not frame_paths:
-            raise ValueError("No mask frames generated")
-        self._encode_preview_video(job, frame_paths, out_mp4)
+            staged_video = osp.join(tmp_root, "preview.mp4")
+            self._encode_preview_video(job, frame_paths, staged_video, cancel_check=job.cancel_requested)
+            self._rebuild_pending_repair_previews(job, tmp_root)
+            if job.cancel_requested():
+                raise RepairCancelled("Preview was cancelled for deletion")
+            png_dir = job.preview_png_dir()
+            previous_frames = osp.join(tmp_root, "previous_frames")
+            if osp.lexists(png_dir):
+                os.replace(png_dir, previous_frames)
+            try:
+                os.replace(staged_frames, png_dir)
+                os.replace(staged_video, job.preview_mp4_path())
+            except OSError:
+                if not osp.exists(staged_frames):
+                    os.replace(png_dir, staged_frames)
+                if osp.lexists(previous_frames):
+                    os.replace(previous_frames, png_dir)
+                raise
+
+    def _rebuild_pending_repair_previews(self, job, tmp_root):
+        """Recover missing repair videos from this job's staged frames."""
+        job._repair_load_meta()
+        for clip in job.repair_clips:
+            output = job.repair_clip_mp4_path(clip["index"])
+            if clip["status"] != "pending" or osp.isfile(output):
+                continue
+            merged = osp.join(self._repair_clip_dir(job, clip["index"]), "merged")
+            paths = [osp.join(merged, f"{idx:08d}.png") for idx in clip["frames"]]
+            if not paths or not all(osp.isfile(path) for path in paths):
+                continue
+            staged = osp.join(tmp_root, osp.basename(output))
+            self._encode_preview_video(job, paths, staged, progress=lambda _: None, cancel_check=job.cancel_requested)
+            os.replace(staged, output)
 
     def _encode_preview_video(
         self, job, frame_paths, out_path, progress=None, cancel_check=None
@@ -2621,9 +2662,7 @@ class SegmentationQueue:
 
     def accept_job(self, job_id):
         """Move the generated rgba frames to ./videos/<garment>/<mask_name>/.
-        Re-accepting is a no-op: if the frames are already in the destination
-        (accepted earlier, or moved there by another job with the same video
-        name / by check_generated_masks.py) report that instead of raising."""
+        Re-accepting the same job is a no-op."""
         with self._lock:
             job = self._by_id.get(job_id)
             if job is None:
@@ -2632,17 +2671,14 @@ class SegmentationQueue:
                 raise ValueError(f"Only finished jobs can be accepted (job is {job.status})")
             png_dir = job.preview_png_dir()
             dest = job.accept_dest_dir()
+            if job.accepted and osp.isdir(dest):
+                return job.to_dict()
+            if job.preview_status in ("queued", "generating") or job.repair_status in ("running", "accepting"):
+                raise ValueError("Wait for preview generation or repair to finish before accepting")
             has_pngs = osp.isdir(png_dir) and any(
                 n.lower().endswith(".png") for n in os.listdir(png_dir)
             )
             if not has_pngs:
-                dest_has_pngs = osp.isdir(dest) and any(
-                    n.lower().endswith(".png") for n in os.listdir(dest)
-                )
-                if dest_has_pngs:
-                    job.accepted = True
-                    job.message = f"Already accepted: mask frames are in {dest}"
-                    return job.to_dict()
                 raise ValueError(
                     "No generated mask frames to accept - press Preview first "
                     "(the preview frames were already moved to ./videos/ or deleted)"
@@ -2653,6 +2689,7 @@ class SegmentationQueue:
             shutil.move(png_dir, dest)
             job.accepted = True
             job.message = f"Accepted: mask frames moved to {dest}"
+            self._persist_finished()
         return job.to_dict()
 
     def delete_artifacts(self, job_id):
@@ -2662,22 +2699,15 @@ class SegmentationQueue:
         here (rather than leaving an empty finished job behind) also removes
         it from the persisted server-restart history.
         """
-        # Signal an applying repair first, then wait for its per-job I/O lock
-        # without holding the queue lock. The worker observes cancellation
-        # while encoding and releases this lock before any files are removed.
+        # Cancel preview/repair writes and wait without holding the queue lock.
         with self._lock:
             job = self._by_id.get(job_id)
             if job is None:
                 raise ValueError(f"No such job: {job_id}")
             if job.status != "done":
                 raise ValueError(f"Only finished jobs can be deleted (job is {job.status})")
-            repair_lock = None
-            if job.repair_status in ("running", "accepting"):
-                job.request_cancel()
-                repair_lock = job._repair_io_lock
-        if repair_lock is not None:
-            repair_lock.acquire()
-        try:
+            job.request_cancel()
+        with job._repair_io_lock:
             with self._lock:
                 job = self._by_id.get(job_id)
                 if job is None:
@@ -2697,24 +2727,14 @@ class SegmentationQueue:
                     if osp.isfile(tmp_path):
                         os.remove(tmp_path)
                         removed.append(tmp_path)
-                png_dir = job.preview_png_dir()
-                if osp.isdir(png_dir):
-                    shutil.rmtree(png_dir, ignore_errors=True)
-                    removed.append(png_dir)
-                out_mp4 = job.preview_mp4_path()
-                if osp.isfile(out_mp4):
-                    os.remove(out_mp4)
-                    removed.append(out_mp4)
+                preview_dir = job.preview_dir()
+                if osp.isdir(preview_dir):
+                    shutil.rmtree(preview_dir)
+                    removed.append(preview_dir)
                 repair_staging = job.repair_staging_dir()
                 if osp.isdir(repair_staging):
                     shutil.rmtree(repair_staging, ignore_errors=True)
                     removed.append(repair_staging)
-                for mp4 in job.repair_mp4_paths():
-                    try:
-                        os.remove(mp4)
-                        removed.append(mp4)
-                    except OSError:  # noqa: BLE001
-                        pass
                 overrides_dir = job.repair_overrides_dir()
                 if osp.isdir(overrides_dir):
                     shutil.rmtree(overrides_dir, ignore_errors=True)
@@ -2722,9 +2742,6 @@ class SegmentationQueue:
                 self._jobs = [j for j in self._jobs if j.job_id != job_id]
                 self._by_id.pop(job_id, None)
                 self._persist_finished()
-        finally:
-            if repair_lock is not None:
-                repair_lock.release()
         return {"ok": True, "removed": removed, "deleted_job_id": job_id}
 
     # ------------------------------------------------------------- frame repair
@@ -2955,7 +2972,7 @@ class SegmentationQueue:
                     "Frame repair needs a tracking-mode job (pure_text jobs "
                     "generate independent per-frame detections)"
                 )
-            if job.accepted or osp.isdir(job.accept_dest_dir()):
+            if job.accepted and osp.isdir(job.accept_dest_dir()):
                 raise ValueError(
                     "Mask frames are already accepted - frame repair is not available"
                 )
@@ -3359,11 +3376,11 @@ class SegmentationQueue:
             job, "Copying the repaired frames into the preview frames"
         )
         png_dir = job.preview_png_dir()
-        os.makedirs(png_dir, exist_ok=True)
-        for frame_idx in frames:
-            src = osp.join(merged_dir, f"{frame_idx:08d}.png")
-            if osp.isfile(src):
-                shutil.copyfile(src, osp.join(png_dir, f"{frame_idx:08d}.png"))
+        if osp.isdir(png_dir):
+            for frame_idx in frames:
+                src = osp.join(merged_dir, f"{frame_idx:08d}.png")
+                if osp.isfile(src):
+                    shutil.copyfile(src, osp.join(png_dir, f"{frame_idx:08d}.png"))
         if not rewrite_tar:
             # keep the repaired frames so a later Preview regeneration from
             # the (stale) result tars re-applies this repair
@@ -4138,44 +4155,44 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send_file_range(self, path, content_type):
         """Stream a file with HTTP Range support (needed for <video> seeking)."""
-        size = os.path.getsize(path)
-        range_header = self.headers.get("Range")
-        if range_header and range_header.startswith("bytes="):
-            try:
-                range_spec = range_header[len("bytes="):]
-                start_str, _, end_str = range_spec.partition("-")
-                start = int(start_str) if start_str else 0
-                end = int(end_str) if end_str else size - 1
-                start = max(0, min(start, size - 1))
-                end = max(start, min(end, size - 1))
-                length = end - start + 1
-                self.send_response(206)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-                self.send_header("Content-Length", str(length))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                with open(path, "rb") as fh:
-                    fh.seek(start)
-                    remaining = length
-                    while remaining > 0:
-                        chunk = fh.read(min(1024 * 1024, remaining))
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        remaining -= len(chunk)
-                return
-            except (ValueError, OverflowError):
-                pass  # fall back to a full-body response
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(size))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
         with open(path, "rb") as fh:
-            shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
+            # Regeneration can replace the path while a client streams the old
+            # MP4. Get the size and bytes from the same open file.
+            size = os.fstat(fh.fileno()).st_size
+            bounds = None
+            range_header = self.headers.get("Range")
+            if size and range_header and range_header.startswith("bytes="):
+                try:
+                    start_str, _, end_str = range_header[len("bytes="):].partition("-")
+                    start = int(start_str) if start_str else 0
+                    end = int(end_str) if end_str else size - 1
+                    start = max(0, min(start, size - 1))
+                    end = max(start, min(end, size - 1))
+                    bounds = (start, end)
+                except (ValueError, OverflowError):
+                    pass  # fall back to a full-body response
+            self.send_response(206 if bounds else 200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            length = size
+            if bounds:
+                start, end = bounds
+                length = end - start + 1
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if not bounds:
+                shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
+                return
+            fh.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = fh.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
 
     def _read_body(self):
         length = int(self.headers.get("Content-Length", 0) or 0)
@@ -4530,11 +4547,6 @@ def main():
     # behave exactly like in the original script
     os.chdir(_REPO_ROOT)
 
-    # Remove tar extraction leftovers from a previous (possibly crashed) run
-    stale_tmp = osp.join(MASK_PNG_ROOT, ".tmp_extract")
-    if osp.isdir(stale_tmp):
-        shutil.rmtree(stale_tmp, ignore_errors=True)
-
     # Start the background video-segmentation task queue (Task 2)
     SEG_QUEUE.start()
 
@@ -4562,7 +4574,7 @@ def main():
     print(f"  Uploaded video folders go to: {UPLOAD_ROOT}/<folder_name>/")
     print(f"  Segmentation results go to: <repo_root>/saved_images/run_video/<video_stem>/")
     print(f"  Finished segmentation jobs persist in: {JOB_HISTORY_FILE}")
-    print(f"  Mask previews: {MASK_PNG_ROOT}/<video_stem>/ (frames) + <video_stem>_mask.mp4")
+    print(f"  Mask previews: {MASK_PNG_ROOT}/.jobs/<artifact_id>/frames/ and preview.mp4")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

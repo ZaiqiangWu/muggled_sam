@@ -1396,9 +1396,13 @@ function segRepairHtml(job) {
       <span class="seg-repair-chip" title="Repair clip in progress (result files are being rewritten): ${escHtml(rangeText)}">applying: ${escHtml(rangeText)}</span>`;
   }
   if (pending.length) {
-    let html = pending.map((c) => `
+    const playable = pending.filter((c) => c.url);
+    let html = playable.map((c) => `
       <button class="seg-repair-preview" data-id="${id}" data-clip="${c.index}"
         title="Play the repaired preview for frames ${escHtml(segClipRangeText(c))} - then Accept or Discard this clip in the dialog">&#x25B6; ${escHtml(segClipRangeText(c))}</button>`).join("");
+    if (!playable.length && job.preview_status === "ready" && !job.accepted && job.has_tars) {
+      html += `<button class="seg-repair-open" data-id="${id}" title="Choose a frame range to repair">Repair</button>`;
+    }
     if (pending.length > 1) {
       html += `<button class="seg-repair-accept-all" data-id="${id}"
         title="Apply all ${pending.length} pending repairs to the preview PNG frames">Accept all repairs</button>`;

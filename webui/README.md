@@ -208,13 +208,16 @@ Each finished job card has three buttons on the bottom right:
 - **Preview** — generates the mask preview video (the `check_generated_masks.py`
   flow: extract the job's tar files, merge multiple object masks into rgba
   png frames, encode a white-background mp4). The frames are kept in
-  `./generated_mask_videos/<video_stem>/` (NOT moved to `./videos/...` yet)
-  and the video in `./generated_mask_videos/<video_stem>_mask.mp4`. While
+  `./generated_mask_videos/.jobs/<artifact_id>/frames/` until Accept, and the
+  video is `preview.mp4` in the same job directory. While
   generating, the button shows a circular progress ring; when done it becomes
   a play button, and pressing it again opens a video dialog (seekable
   progress bar, X in the top-right corner; the video just stops when finished,
   the window stays open). Requires `imageio` + `imageio-ffmpeg` (same as
   `util/multithread_video_writer.py`).
+  Open **Preview** to regenerate previews created before job-specific
+  storage. Regeneration uses the existing result tars and accepted repairs,
+  and recreates pending repair clips from their staged frames.
   For jobs with Exclude buffers, Preview and Repair clear any pixel covered
   by an Exclude mask after compositing the Include masks. The job saves
   per-object PNG tars with transparent backgrounds so the masks are available
@@ -256,9 +259,9 @@ Each finished job card has three buttons on the bottom right:
   with `step_video_masking` (same calls as normal tracking; the saved
   exemplar bank is kept as the prompt memory; the model/banks are loaded once
   for the whole repair). Repaired frames are staged under
-  `./generated_mask_videos/.repair_staging/<job_id>/clipNN/` and each clip is
+  `./generated_mask_videos/.repair_staging/<artifact_id>/clipNN/` and each clip is
   encoded into its own short preview
-  `./generated_mask_videos/<video_stem>_repaired_mask_cNN.mp4` — exactly the
+  `./generated_mask_videos/.jobs/<artifact_id>/repair-NN.mp4` — exactly the
   selected A/D frame range (no context frames); the untouched full video is
   the normal mask preview.
   **The original result files are not touched until you decide**. After the
