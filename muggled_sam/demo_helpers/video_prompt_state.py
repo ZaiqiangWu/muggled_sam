@@ -7,7 +7,7 @@ can be persisted without changing the stored tracking objects.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 
@@ -15,11 +15,13 @@ _FORMAT_VERSION = 2
 _OBJECTS_KEY = "objects"
 _TEXT_PROMPT_KEY = "text_prompt"
 _TEXT_PROMPTS_KEY = "text_prompts"
+_EXCLUSION_BUFFERS_KEY = "exclusion_buffers"
 _VERSION_KEY = "format_version"
 
 
 def make_tracking_state(
-    objects: Mapping[int, Any], text_prompts: Mapping[int, str] | str | None = None
+    objects: Mapping[int, Any], text_prompts: Mapping[int, str] | str | None = None,
+    *, exclusion_buffers: Iterable[int] = (),
 ) -> dict[str, Any]:
     """Build the on-disk representation for video tracking prompts.
 
@@ -39,11 +41,26 @@ def make_tracking_state(
     if not all(isinstance(index, int) and isinstance(prompt, str) for index, prompt in normalized_prompts.items()):
         raise TypeError("text_prompts must map integer buffer indices to strings")
 
-    return {
+    state = {
         _VERSION_KEY: _FORMAT_VERSION,
         _OBJECTS_KEY: dict(objects),
         _TEXT_PROMPTS_KEY: normalized_prompts,
     }
+    exclusions = list(exclusion_buffers)
+    if exclusions:
+        state[_EXCLUSION_BUFFERS_KEY] = exclusions
+        state[_EXCLUSION_BUFFERS_KEY] = sorted(get_exclusion_buffers(state, objects))
+    return state
+
+
+def get_exclusion_buffers(saved_state: Mapping, objects: Mapping) -> set[int]:
+    """Read the optional buffer roles without changing the legacy unpacking API."""
+    indices = saved_state.get(_EXCLUSION_BUFFERS_KEY, [])
+    if not isinstance(indices, list) or any(
+        type(index) is not int or index < 0 or index not in objects for index in indices
+    ):
+        raise ValueError("Prompt file has invalid exclusion buffer indices")
+    return set(indices)
 
 
 def unpack_tracking_state(saved_state: Any) -> tuple[dict[Any, Any], dict[int, str]]:

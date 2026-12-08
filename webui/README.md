@@ -72,8 +72,10 @@ exactly like in the script:
 4. **Play/Pause** (space, the script's Track button) starts/stops tracking.
    Playback runs at the speed the model allows (the script paces its display
    window at 60 fps). Tracking auto-pauses at the last frame.
-5. **Buffers** (`v`/`b`): each buffer holds one tracked object. Switching
-   buffers clears working prompts, exactly like the script.
+5. **Buffers** (`v`/`b`): each buffer holds one tracked object. The default
+   groups are **Include 1–4** and **Exclude 1–4**. Mark an object in an Exclude
+   slot to subtract its region when generating a Mask Preview. Switching
+   buffers clears working prompts.
    **Enable Recording** records the masked frames of tracked buffers into
    memory; **Save Buffer** writes them out (ffmpeg mp4 if an ffmpeg path is
    configured, otherwise a tarfile of PNGs), and **Clear Buffer** wipes them.
@@ -86,8 +88,8 @@ exactly like in the script:
    either tab during the upload. To open an uploaded clip, click **Open** and
    browse into `videos/`.
 7. **Save** (or `g`) writes `./tracking_states/<video_stem>.pt` with the
-   tracking state of every buffer that has prompts (plus their text
-   prompts).
+   tracking state of every buffer that has prompts, including text prompts
+   and which buffers are marked Exclude.
    **Close** (`q`) saves state first, then releases the video — the same as
    quitting the script's window.
 
@@ -115,7 +117,7 @@ startup; the web version does the same thing interactively on the first frame).
 | Use aspect ratio | `-ar / --use_aspect_ratio` |
 | Base size px | `-b / --base_size_px` |
 | Display size | `-s / --display_size` |
-| Num buffers | `-n / --num_buffers` |
+| Include buffers | `-n / --num_buffers` (plus four Exclude slots in the Web UI) |
 | Max memories | `--max_memories` |
 | Max pointers | `--max_pointers` |
 | Keep bad objscores | `--keep_bad_objscores` |
@@ -210,6 +212,12 @@ Each finished job card has three buttons on the bottom right:
   progress bar, X in the top-right corner; the video just stops when finished,
   the window stays open). Requires `imageio` + `imageio-ffmpeg` (same as
   `util/multithread_video_writer.py`).
+  For jobs with Exclude buffers, Preview and Repair clear any pixel covered
+  by an Exclude mask after compositing the Include masks. The job saves
+  per-object PNG tars with transparent backgrounds so the masks are available
+  for compositing. Existing prompt files without Exclude metadata keep their
+  original behavior. When merging prompt files, a shared buffer index must
+  have the same role in each file that uses it.
 - **Repair** — for isolated flawed frames (the mask breaks on a frame or
   short range, then tracking recovers). Opens the preview video with an
   **A/D point picker**: play or scrub to the start of a flawed range and

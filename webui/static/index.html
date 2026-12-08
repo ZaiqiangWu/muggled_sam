@@ -115,7 +115,8 @@
       <!-- Buffers / recording -->
       <fieldset id="buffer-fieldset">
         <legend>Buffers (v / b) - Mask Data (MB)</legend>
-        <div class="row wrap" id="buffer-row"></div>
+        <div class="row wrap buffer-row" id="include-buffer-row"></div>
+        <div class="row wrap buffer-row" id="exclude-buffer-row"></div>
         <div class="row">
           <button id="btn-save-buffer">Save Buffer</button>
           <button id="btn-clear-buffer">Clear Buffer</button>
@@ -152,7 +153,7 @@
           <label>Device (-d)<input type="text" id="cfg-device" placeholder="cpu / cuda / mps"></label>
           <label>Display size (-s)<input type="number" id="cfg-display_size" value="900" min="100" max="10000"></label>
           <label>Base size px (-b)<input type="number" id="cfg-base_size_px" value="2048" min="128" step="128"></label>
-          <label>Num buffers (-n)<input type="number" id="cfg-num_buffers" value="4" min="1" max="16"></label>
+          <label>Include buffers (-n)<input type="number" id="cfg-num_buffers" value="4" min="1" max="16"></label>
           <label>Max memories<input type="number" id="cfg-max_memories" value="6" min="0" max="64"></label>
           <label>Max pointers<input type="number" id="cfg-max_pointers" value="15" min="0" max="128"></label>
           <label>Object score threshold<input type="number" id="cfg-objscore_threshold" value="0" step="0.05" min="-1" max="1"></label>

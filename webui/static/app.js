@@ -23,7 +23,8 @@ const state = {
   endReached: false,
   buffer: 0,
   maskIdx: 1,
-  numBuffers: 4,
+  numBuffers: 8,
+  numIncludeBuffers: 4,
   score: 0,
   playing: false,
   playTimer: null,
@@ -238,29 +239,31 @@ function setPreviews(previewsB64) {
 }
 
 function updateBufferButtons() {
-  const row = $("buffer-row");
-  if (row.childElementCount !== state.numBuffers) {
-    row.innerHTML = "";
-    for (let i = 0; i < state.numBuffers; i++) {
-      const btn = document.createElement("button");
-      btn.className = "tool";
-      btn.style.minWidth = "56px";
-      btn.onclick = () => selectBuffer(i);
-      row.appendChild(btn);
+  const includeCount = state.numIncludeBuffers;
+  const groups = [
+    [$("include-buffer-row"), "Include", 0, includeCount],
+    [$("exclude-buffer-row"), "Exclude", includeCount, state.numBuffers - includeCount],
+  ];
+  for (const [row, name, start, count] of groups) {
+    if (row.childElementCount !== count) {
+      row.replaceChildren();
+      for (let n = 0; n < count; n++) {
+        const btn = document.createElement("button");
+        btn.className = "tool";
+        row.appendChild(btn);
+      }
     }
-  }
-  for (let i = 0; i < state.numBuffers; i++) {
-    const btn = row.children[i];
-    const info = state.status && state.status.buffers ? state.status.buffers[i] : null;
-    const mb = info ? info.mb.toFixed(1) : "0.0";
-    const has = info ? info.has_prompts : false;
-    const selected = i === state.buffer;
-    if (btn.dataset.sel !== String(selected)) {
-      btn.classList.toggle("selected", selected);
-      btn.dataset.sel = String(selected);
+    for (let n = 0; n < count; n++) {
+      const idx = start + n;
+      const btn = row.children[n];
+      const info = state.status?.buffers?.[idx];
+      btn.onclick = () => selectBuffer(idx);
+      const mb = info ? info.mb.toFixed(1) : "0.0";
+      btn.classList.toggle("selected", idx === state.buffer);
+      const marker = info?.has_prompts ? " ●" : "";
+      const label = `${name} ${n + 1}<br><small>${mb} MB${marker}</small>`;
+      if (btn.innerHTML !== label) btn.innerHTML = label;
     }
-    const label = `${i + 1}${has ? " ●" : ""}<br><small>${mb} MB</small>`;
-    if (btn.innerHTML !== label) btn.innerHTML = label;
   }
 }
 
@@ -304,6 +307,7 @@ function updateInfoFromDisplay(res) {
   state.buffer = res.buffer;
   state.maskIdx = res.mask_idx;
   state.numBuffers = res.num_buffers;
+  state.numIncludeBuffers = res.num_include_buffers;
   state.score = res.score;
   state.video.fps = res.fps || state.video.fps;
   state.video.total_frames = res.total_frames;
@@ -406,6 +410,7 @@ async function pollStatus() {
     state.buffer = st.ui.buffer;
     state.maskIdx = st.ui.mask_idx;
     state.numBuffers = st.ui.num_buffers;
+    state.numIncludeBuffers = st.ui.num_include_buffers;
     state.score = st.score;
 
     // header

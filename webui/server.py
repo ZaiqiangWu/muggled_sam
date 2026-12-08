@@ -84,7 +84,11 @@ from muggled_sam.demo_helpers.misc import (  # noqa: E402
 )
 from muggled_sam.demo_helpers.contours import get_contours_from_mask, pixelize_contours  # noqa: E402
 from muggled_sam.demo_helpers.video_data_storage import SAMVideoObjectResults, SAMVideoBuffer  # noqa: E402
-from muggled_sam.demo_helpers.video_prompt_state import make_tracking_state, unpack_tracking_state  # noqa: E402
+from muggled_sam.demo_helpers.video_prompt_state import (  # noqa: E402
+    get_exclusion_buffers,
+    make_tracking_state,
+    unpack_tracking_state,
+)
 from muggled_sam.demo_helpers.saving import save_video_frames, get_save_name  # noqa: E402
 from muggled_sam.demo_helpers.ffmpeg import (  # noqa: E402
     get_default_ffmpeg_command,
@@ -107,6 +111,7 @@ DEFAULT_BASE_SIZE = 2048
 DEFAULT_MAX_MEMORY_HISTORY = 6
 DEFAULT_MAX_POINTER_HISTORY = 15
 DEFAULT_NUM_OBJECT_BUFFERS = 4
+NUM_EXCLUSION_BUFFERS = 4
 DEFAULT_OBJECT_SCORE_THRESHOLD = 0.0
 DEFAULT_BG_COLOR_HEX = "ff00ff00"
 DEFAULT_FFMPEG = get_default_ffmpeg_command()
@@ -337,7 +342,8 @@ class Session:
         self.crop_tlbr_norm = None
 
         # Per-object storage
-        self.num_obj_buffers = DEFAULT_NUM_OBJECT_BUFFERS
+        self.num_include_buffers = DEFAULT_NUM_OBJECT_BUFFERS
+        self.num_obj_buffers = self.num_include_buffers + NUM_EXCLUSION_BUFFERS
         self.objiter = list(range(self.num_obj_buffers))
         self.memory_list = []
         self.prompt_store_log = []  # per-buffer list of 'Store Prompt' events (for undo)
@@ -398,7 +404,7 @@ class Session:
         """
         with self.lock:
             need_reopen = False
-            model_keys = {"model_path", "device", "use_float32", "num_buffers"}
+            model_keys = {"model_path", "device", "use_float32", "num_buffers", "disable_save"}
             for key, value in updates.items():
                 if key not in self.cfg:
                     continue
@@ -416,16 +422,19 @@ class Session:
             if "bg_color_hex" in updates:
                 self._setup_masking()
 
-            if "num_buffers" in updates or "disable_save" in updates:
-                self.num_obj_buffers = self._effective_num_buffers()
-                self.objiter = list(range(self.num_obj_buffers))
+            if not self.is_open and {"num_buffers", "disable_save"} & updates.keys():
+                self._configure_buffers()
 
             return self.config_snapshot(), need_reopen
 
-    def _effective_num_buffers(self):
-        # Like the script: num_obj_buffers = num_buffers if enable_saving else 1
-        enable_saving = not self.cfg["disable_save"]
-        return self.cfg["num_buffers"] if enable_saving else 1
+    def _configure_buffers(self):
+        if self.cfg["disable_save"]:
+            self.num_include_buffers = self.num_obj_buffers = 1
+        else:
+            self.num_include_buffers = self.cfg["num_buffers"]
+            self.num_obj_buffers = self.num_include_buffers + NUM_EXCLUSION_BUFFERS
+        self.objiter = list(range(self.num_obj_buffers))
+        self.buffer_select_idx = min(self.buffer_select_idx, self.num_obj_buffers - 1)
 
     def _setup_masking(self):
         # Set up masking/chroma-keying for saving frames
@@ -542,8 +551,7 @@ class Session:
             )
 
             # Set up per-object storage for masking/saving results
-            self.num_obj_buffers = self._effective_num_buffers()
-            self.objiter = list(range(self.num_obj_buffers))
+            self._configure_buffers()
             self.maskresults_list = [MaskResults.create(init_mask_preds) for _ in self.objiter]
             self.savebuffers_list = [SaveBufferData.create() for _ in self.objiter]
             self.memory_list = [
@@ -1371,7 +1379,9 @@ class Session:
             else:
                 stem = "webcam"
             save_path = osp.join(STATE_SAVE_DIR, f"{stem}.pt")
-            torch.save(make_tracking_state(save_data, saved_text_prompts), save_path)
+            exclusions = [idx for idx in save_data if idx >= self.num_include_buffers]
+            tracking_state = make_tracking_state(save_data, saved_text_prompts, exclusion_buffers=exclusions)
+            torch.save(tracking_state, save_path)
             self._log(f"Saved tracking state to {osp.abspath(save_path)}")
             return {"ok": True, "saved": True, "path": save_path, "objects": sorted(save_data.keys())}
 
@@ -1472,6 +1482,7 @@ class Session:
             "mask_idx": self.selected_mask_idx,
             "score": round(self.maskresults_list[buffer].objscore, 3) if self.maskresults_list else 0.0,
             "num_buffers": self.num_obj_buffers,
+            "num_include_buffers": self.num_include_buffers,
             "num_prompt_mems": self.memory_list[buffer].get_num_memories()[0] if self.memory_list else 0,
             "prompts": {
                 "boxes": [list(b) for b in self.prompts[0]],
@@ -1503,9 +1514,9 @@ class Session:
             buffer = min(self.buffer_select_idx, max(self.num_obj_buffers - 1, 0))
             num_prompt_mems = num_prev_mems = 0
             score = 0.0
-            if self.memory_list:
+            if buffer < len(self.memory_list):
                 num_prompt_mems, num_prev_mems = self.memory_list[buffer].get_num_memories()
-            if self.maskresults_list:
+            if buffer < len(self.maskresults_list):
                 score = round(self.maskresults_list[buffer].objscore, 3)
             vram = self.vram_report.get_vram_usage()
             buffer_info = []
@@ -1551,6 +1562,7 @@ class Session:
                     "enable_history": self.enable_history,
                     "is_record_enabled": self.is_record_enabled,
                     "num_buffers": self.num_obj_buffers,
+                    "num_include_buffers": self.num_include_buffers,
                 },
                 "score": score,
                 "num_prompt_mems": num_prompt_mems,
@@ -1676,6 +1688,7 @@ class SegJob:
         self.message = ""
         self.error = None
         self.saved_paths = []
+        self.exclusion_buffers = set()
         self.created_at = time.time()
         self.started_at = None
         self.finished_at = None
@@ -1797,6 +1810,16 @@ class SegJob:
         """This job's saved tarfile results (the inputs for Preview/Delete)."""
         return [p for p in self.saved_paths if str(p).endswith(".tar")]
 
+    def num_object_buffers(self):
+        return max(int(self.config["num_buffers"]), max(self.exclusion_buffers, default=-1) + 1)
+
+    def result_masking(self):
+        color = FrameCompositing.parse_hex_color(self.config["bg_color_hex"])
+        if self.exclusion_buffers:
+            # The channel is used as a binary mask by previews and seed masks.
+            color = (*color[:3], 0)
+        return FrameCompositing(color)
+
     def to_dict(self):
         elapsed = None
         if self.started_at is not None:
@@ -1912,6 +1935,7 @@ class SegJob:
             "prompt_paths": list(self.prompt_paths),
             "video_path": self.video_path,
             "config": dict(self.config),
+            "exclusion_buffers": sorted(self.exclusion_buffers),
             "status": self.status,
             "phase": self.phase,
             "current_frame": self.current_frame,
@@ -2008,6 +2032,7 @@ class SegmentationQueue:
             job.message = str(d.get("message", "") or "")
             job.error = d.get("error")
             job.saved_paths = list(d.get("saved_paths") or [])
+            job.exclusion_buffers = set(d.get("exclusion_buffers") or [])
             job.created_at = float(d.get("created_at") or time.time())
             job.started_at = d.get("started_at")
             job.finished_at = d.get("finished_at")
@@ -2423,11 +2448,33 @@ class SegmentationQueue:
                     if self._preview_active_job == job.job_id:
                         self._preview_active_job = None
 
+    @staticmethod
+    def _compose_preview_frame(layers, exclusions):
+        """Composite included BGRA layers, then clear pixels in any exclusion."""
+        first = layers[0][1]
+        if any(img is None or img.ndim != 3 or img.shape[2] != 4 for _, img in layers):
+            raise ValueError("Expected a BGRA mask image for every preview layer")
+        if any(img.shape != first.shape for _, img in layers):
+            raise ValueError("Preview layers have different dimensions")
+        included = [img for idx, img in layers if idx not in exclusions]
+        frame = included[0].copy() if included else np.zeros_like(first)
+        for img in included[1:]:
+            mask = img[..., 3] > 0
+            frame[mask] = img[mask]
+        for idx, img in layers:
+            if idx in exclusions:
+                frame[img[..., 3] > 0] = 0
+        return frame
+
     def _generate_preview(self, job):
         """Extract the job's tars, merge per-object masks into rgba pngs under
         ./generated_mask_videos/<mask_name>/, then encode the white-background
         preview mp4 ./generated_mask_videos/<mask_name>_mask.mp4."""
-        tars = [p for p in job.tar_result_paths() if osp.isfile(p)]
+        result_paths = job.tar_result_paths()
+        for path in result_paths:
+            if self._tar_obj_index(path) in job.exclusion_buffers and not osp.isfile(path):
+                raise ValueError(f"Missing Exclude buffer result: {osp.basename(path)}")
+        tars = sorted((p for p in result_paths if osp.isfile(p)), key=osp.basename)
         png_dir = job.preview_png_dir()
         out_mp4 = job.preview_mp4_path()
         os.makedirs(MASK_PNG_ROOT, exist_ok=True)
@@ -2437,68 +2484,60 @@ class SegmentationQueue:
         os.makedirs(tmp_root, exist_ok=True)
         try:
             # 1) extract every tar into its own folder (progress 0.00 -> 0.08)
+            layers = []
             for i, tar_path in enumerate(tars):
-                tar_name = osp.basename(tar_path).split(".")[0]
-                extract_path = osp.join(tmp_root, tar_name)
+                obj_idx = self._tar_obj_index(tar_path)
+                if job.exclusion_buffers and obj_idx is None:
+                    raise ValueError(f"Cannot identify the buffer for result tar: {osp.basename(tar_path)}")
+                extract_path = osp.join(tmp_root, str(i))
                 os.makedirs(extract_path, exist_ok=True)
                 with tarfile.open(tar_path, "r") as tar:
                     tar.extractall(path=extract_path, filter="data")
+                pngs = {
+                    name: osp.join(extract_path, name) for name in os.listdir(extract_path)
+                    if name.lower().endswith(".png") and not name.startswith(".")
+                }
+                layers.append((obj_idx, pngs))
                 self._set_preview_progress(job, 0.08 * (i + 1) / len(tars))
 
-            img_dirs = sorted(f.path for f in os.scandir(tmp_root) if f.is_dir())
-            if not img_dirs:
-                raise ValueError("Tar file(s) contained no frame folders")
+            if not layers:
+                raise ValueError("No result tars for Mask Preview")
+            includes = [frames for idx, frames in layers if idx not in job.exclusion_buffers]
+            if includes and any(frames.keys() != includes[0].keys() for frames in includes[1:]):
+                raise ValueError("Included object results contain different frame indices")
+            names = sorted(includes[0] if includes else {name for _, frames in layers for name in frames})
+            if not names:
+                raise ValueError("No png frames found inside the tar file(s)")
 
             # wipe stale generated frames, then write the (merged) set
             if osp.isdir(png_dir):
                 shutil.rmtree(png_dir, ignore_errors=True)
             os.makedirs(png_dir, exist_ok=True)
 
-            if len(img_dirs) == 1:
-                # single object: just relayout the extracted rgba frames
-                src = img_dirs[0]
-                for name in sorted(os.listdir(src)):
-                    if name.lower().endswith(".png") and not name.startswith("."):
-                        shutil.move(osp.join(src, name), osp.join(png_dir, name))
+            if len(layers) == 1 and includes:
+                for name, path in includes[0].items():
+                    shutil.move(path, osp.join(png_dir, name))
                 self._set_preview_progress(job, 0.55)
             else:
-                # multiple objects: overlay frame-by-frame (first = bottom layer)
-                img_lists = []
-                for d in img_dirs:
-                    img_lists.append(sorted(
-                        osp.join(d, n) for n in os.listdir(d)
-                        if n.lower().endswith(".png") and not n.startswith(".")
-                    ))
-                lengths = [len(x) for x in img_lists]
-                if len(set(lengths)) != 1:
-                    raise ValueError(f"Object frame counts differ: {lengths}")
-                n_frames = lengths[0]
-                if n_frames == 0:
-                    raise ValueError("No png frames found inside the tar file(s)")
-
                 done = {"n": 0}
                 done_lock = threading.Lock()
 
-                def merge_frame(i):
-                    datas = [
-                        cv2.imread(img_list[i], cv2.IMREAD_UNCHANGED)
-                        for img_list in img_lists
+                def merge_frame(name):
+                    frame_layers = [
+                        (idx, cv2.imread(frames[name], cv2.IMREAD_UNCHANGED))
+                        for idx, frames in layers if name in frames
                     ]
-                    if any(d is None for d in datas):
-                        raise ValueError(f"Failed to read a frame at index {i}")
-                    frame = datas[0].copy()
-                    for img in datas[1:]:
-                        m = img[..., 3] > 0
-                        frame[m] = img[m]
-                    cv2.imwrite(osp.join(png_dir, f"{i:08d}.png"), frame)
+                    frame = self._compose_preview_frame(frame_layers, job.exclusion_buffers)
+                    if not cv2.imwrite(osp.join(png_dir, name), frame):
+                        raise ValueError(f"Failed to write mask frame {name}")
                     with done_lock:
                         done["n"] += 1
                         self._set_preview_progress(
-                            job, 0.08 + 0.47 * done["n"] / n_frames
+                            job, 0.08 + 0.47 * done["n"] / len(names)
                         )
 
                 with ThreadPoolExecutor(max_workers=8) as pool:
-                    list(pool.map(merge_frame, range(n_frames)))
+                    list(pool.map(merge_frame, names))
         finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
 
@@ -2995,9 +3034,7 @@ class SegmentationQueue:
             "max_side_length": int(cfg["base_size_px"]),
             "use_square_sizing": not bool(cfg["use_aspect_ratio"]),
         }
-        save_masking = FrameCompositing(
-            FrameCompositing.parse_hex_color(cfg["bg_color_hex"])
-        )
+        save_masking = job.result_masking()
         staging = job.repair_staging_dir()
         png_dir = job.preview_png_dir()
 
@@ -3020,7 +3057,7 @@ class SegmentationQueue:
                     loaded_states.append(
                         (prompt_path, *unpack_tracking_state(loaded_data))
                     )
-                num_obj_buffers = int(cfg["num_buffers"])
+                num_obj_buffers = job.num_object_buffers()
                 if len(loaded_states) == 1:
                     _path, loaded_objects, _texts = loaded_states[0]
                     memory_list = [None] * num_obj_buffers
@@ -3043,6 +3080,7 @@ class SegmentationQueue:
                     )
                 self._move_memory_to_device(memory_list, device)
                 tar_by_obj = self._map_tar_to_objects(job, obj_idxs)
+                obj_idxs.sort(key=lambda idx: osp.basename(tar_by_obj[idx]))
 
                 total_track_steps = (
                     sum(len(c["frames"]) for c in clips) * len(obj_idxs)
@@ -3074,6 +3112,19 @@ class SegmentationQueue:
                             tar_by_obj[objidx], seed_f
                         )
                         if seed_mask is None or not seed_mask.any():
+                            if objidx in job.exclusion_buffers:
+                                # Keep the original exclusion frames when the
+                                # seed has no region from which to re-track it.
+                                with tarfile.open(tar_by_obj[objidx], "r") as tar:
+                                    for frame_idx in frames:
+                                        if job.cancel_requested():
+                                            raise RepairCancelled("Repair was cancelled for deletion")
+                                        name = f"{frame_idx:08d}.png"
+                                        with tar.extractfile(name) as src, open(osp.join(obj_dir, name), "wb") as dst:
+                                            shutil.copyfileobj(src, dst)
+                                track_done += len(frames)
+                                self._set_repair_progress(job, 0.6 * track_done / total_track_steps)
+                                continue
                             raise ValueError(
                                 f"Object {objidx + 1} has no saved mask pixels on "
                                 f"the seed frame {seed_f} of clip {min_f}-{max_f} - "
@@ -3136,7 +3187,7 @@ class SegmentationQueue:
                     merged_dir = osp.join(clip_dir, "merged")
                     os.makedirs(merged_dir, exist_ok=True)
                     for frame_idx in frames:
-                        datas = []
+                        layers = []
                         for objidx in obj_idxs:
                             data = cv2.imread(
                                 osp.join(
@@ -3144,16 +3195,13 @@ class SegmentationQueue:
                                 ),
                                 cv2.IMREAD_UNCHANGED,
                             )
-                            if data is None or data.ndim != 3 or data.shape[2] < 4:
+                            if data is None:
                                 raise ValueError(
                                     f"Failed to read repaired frame {frame_idx} "
                                     f"(object {objidx + 1})"
                                 )
-                            datas.append(data)
-                        merged = datas[0].copy()
-                        for data in datas[1:]:
-                            m = data[..., 3] > 0
-                            merged[m] = data[m]
+                            layers.append((objidx, data))
+                        merged = self._compose_preview_frame(layers, job.exclusion_buffers)
                         ok, png = cv2.imencode(".png", merged)
                         if not ok:
                             raise ValueError(
@@ -3663,11 +3711,22 @@ class SegmentationQueue:
         # 3) prompt state (one or more .pt files)
         torch.serialization.add_safe_globals([SAMVideoObjectResults, SAMVideoBuffer, deque])
         loaded_states = []
+        include_buffers = set()
+        exclusion_buffers = set()
         for prompt_path in job.prompt_paths:
             loaded_data = torch.load(prompt_path, map_location=device, weights_only=False)
-            loaded_states.append((prompt_path, *unpack_tracking_state(loaded_data)))
+            objects, texts = unpack_tracking_state(loaded_data)
+            exclusions = get_exclusion_buffers(loaded_data, objects)
+            include_buffers.update(objects.keys() - exclusions)
+            exclusion_buffers.update(exclusions)
+            loaded_states.append((prompt_path, objects, texts))
+        conflicts = include_buffers & exclusion_buffers
+        if conflicts:
+            slots = ", ".join(str(idx + 1) for idx in sorted(conflicts))
+            raise ValueError(f"Prompt files disagree on Include/Exclude roles for buffer(s) {slots}")
+        job.exclusion_buffers = exclusion_buffers
 
-        num_obj_buffers = int(cfg["num_buffers"])
+        num_obj_buffers = job.num_object_buffers()
         use_pure_text = bool(cfg["pure_text"])
         pure_text_score_threshold = float(cfg["pure_text_score_threshold"])
 
@@ -3725,9 +3784,11 @@ class SegmentationQueue:
                 return
 
         # 4) masking + ffmpeg + encoder config
-        mask_color_bgra = FrameCompositing.parse_hex_color(cfg["bg_color_hex"])
-        save_masking = FrameCompositing(mask_color_bgra)
+        save_masking = job.result_masking()
         use_ffmpeg, ffmpeg_path = verify_ffmpeg_path(cfg.get("ffmpeg"))
+        if job.exclusion_buffers:
+            # Mask Preview needs the original per-object PNG alpha channels.
+            use_ffmpeg = False
         imgenc_config_dict = {
             "max_side_length": int(cfg["base_size_px"]),
             "use_square_sizing": not bool(cfg["use_aspect_ratio"]),
@@ -3770,6 +3831,7 @@ class SegmentationQueue:
                         detector_model, save_masking, saved_text_prompts,
                         imgenc_config_dict, pure_text_score_threshold,
                         savebuffers_list, frame, real_frame_idx,
+                        transparent_empty=bool(job.exclusion_buffers),
                     )
                 else:
                     self._seg_track_frame(
@@ -3896,12 +3958,12 @@ class SegmentationQueue:
 
     def _seg_pure_text_frame(self, detector_model, save_masking, saved_text_prompts,
                              imgenc_config_dict, pure_text_score_threshold,
-                             savebuffers_list, frame, real_frame_idx):
+                             savebuffers_list, frame, real_frame_idx, *, transparent_empty=False):
         detection_img, _, _ = detector_model.encode_detection_image(
             frame, **imgenc_config_dict
         )
         mask_by_text_prompt = {}
-        black_png = None
+        empty_png = None
         for objidx, text_prompt in saved_text_prompts.items():
             if text_prompt not in mask_by_text_prompt:
                 encoded_exemplars = detector_model.encode_exemplars(
@@ -3922,16 +3984,16 @@ class SegmentationQueue:
                     )
             save_mask = mask_by_text_prompt[text_prompt]
             if save_mask is None:
-                if black_png is None:
+                if empty_png is None:
                     empty_mask = np.zeros(frame.shape[0:2], dtype=np.uint8)
-                    black_frame = np.zeros_like(save_masking.mask_frame(frame, empty_mask))
-                    if black_frame.ndim == 3 and black_frame.shape[2] == 4:
-                        black_frame[:, :, 3] = 255
-                    ok, black_png = cv2.imencode(".png", black_frame)
+                    empty_frame = np.zeros_like(save_masking.mask_frame(frame, empty_mask))
+                    if not transparent_empty and empty_frame.ndim == 3 and empty_frame.shape[2] == 4:
+                        empty_frame[:, :, 3] = 255
+                    ok, empty_png = cv2.imencode(".png", empty_frame)
                     if not ok:
-                        black_png = None
-                if black_png is not None:
-                    savebuffers_list[objidx].png_per_frame_dict[real_frame_idx] = black_png
+                        empty_png = None
+                if empty_png is not None:
+                    savebuffers_list[objidx].png_per_frame_dict[real_frame_idx] = empty_png
             else:
                 save_frame = save_masking.mask_frame(frame, save_mask)
                 ok, png = cv2.imencode(".png", save_frame)
