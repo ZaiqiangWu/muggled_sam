@@ -619,11 +619,14 @@ input[type="range"] { width: 100%; }
 }
 .seg-repair-speed-row {
   display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   justify-content: flex-end;
   margin-top: 6px;
   font-size: 12px;
 }
 .seg-repair-speed-row label { display: inline-flex; align-items: center; gap: 6px; }
+.seg-repair-speed-row label[hidden] { display: none; }
 .seg-repair-speed-row select { font-size: 12px; }
 
 /* The repair timeline is separate from the browser's native controls so
@@ -718,8 +721,9 @@ input[type="range"] { width: 100%; }
   object-fit: contain;
 }
 #seg-repair-frame-image {
-  /* Preview PNGs are RGBA masks. Show transparent pixels as a familiar
-     checkerboard rather than the video's black letterbox background. */
+  background-color: #00ff00;
+}
+#seg-repair-frame-image.checkerboard {
   background-color: #9b9b9b;
   background-image:
     linear-gradient(45deg, #bdbdbd 25%, transparent 25%),

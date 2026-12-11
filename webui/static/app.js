@@ -1990,6 +1990,7 @@ function openSegRepairPicker(jobId) {
   $("seg-repair-pick").style.display = "flex";
   $("seg-repair-speed-row").style.display = "flex";
   $("seg-repair-frame-play").style.display = "";
+  $("seg-repair-background-control").hidden = false;
   $("seg-repair-timeline").style.display = "flex";
   $("seg-repair-clips").style.display = "flex";
   $("seg-repair-actions").style.display = "none";
@@ -2350,6 +2351,7 @@ function openSegRepairPreview(jobId, clipIndex) {
   $("seg-repair-frame-image").style.display = "none";
   video.style.display = "block";
   $("seg-repair-frame-play").style.display = "none";
+  $("seg-repair-background-control").hidden = true;
   video.playbackRate = state.segRepairPlaybackRate;
   $("seg-preview-title").textContent =
     `Repair preview \u00b7 ${job.label || job.job_id} \u00b7 clip ${rangeText}`;
@@ -2791,6 +2793,11 @@ function wireSeg() {
   $("seg-repair-speed").onchange = () => {
     setSegRepairPlaybackRate(Number($("seg-repair-speed").value));
   };
+  const background = $("seg-repair-background");
+  background.onchange = () => {
+    $("seg-repair-frame-image").classList.toggle("checkerboard", background.value === "checkerboard");
+  };
+  background.onchange();
   $("seg-repair-frame-play").onclick = () => {
     if (state.segRepairUseFrames) {
       setSegRepairFramePlaying(!state.segRepairFramesPlaying);
@@ -2849,6 +2856,7 @@ function wireSeg() {
     const repairPreviewOpen = $("seg-preview-dialog").style.display !== "none" &&
       $("seg-repair-actions").style.display !== "none";
     if (!state.segRepairPick && !repairPreviewOpen) return;
+    if (evt.target === background) return;
     const tag = (evt.target && evt.target.tagName) || "";
     if (evt.key === "ArrowUp" || evt.key === "ArrowDown") {
       evt.preventDefault();
