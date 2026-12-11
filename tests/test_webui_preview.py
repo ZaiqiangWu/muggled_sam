@@ -87,6 +87,22 @@ class MaskPreviewTest(unittest.TestCase):
         self.assertEqual(preview.read_bytes(), old_video)
         self.assertEqual(len(list(Path(job.preview_png_dir()).iterdir())), 3)
 
+    def test_restart_renames_artifact_id_only_preview_directory(self):
+        job = self.job("j1", "first", (0, 0, 255))
+        old_dir = Path(server.MASK_PNG_ROOT) / ".jobs" / job.artifact_id
+        old_dir.mkdir(parents=True)
+        (old_dir / "preview.mp4").write_bytes(b"existing preview")
+        (old_dir / "repair-0.mp4").write_bytes(b"existing repair")
+        Path(server.JOB_HISTORY_FILE).write_text(json.dumps({"jobs": [job.to_storage()]}))
+
+        self.queue._load_history()
+        restored = self.queue.get_job(job.job_id)
+        self.assertEqual(Path(restored.preview_dir()).name, f"clip_{job.artifact_id}")
+        self.assertEqual(restored.to_dict()["preview_status"], "ready")
+        self.assertEqual(Path(restored.preview_mp4_path()).read_bytes(), b"existing preview")
+        self.assertEqual(Path(restored.repair_clip_mp4_path(0)).read_bytes(), b"existing repair")
+        self.assertFalse(old_dir.exists())
+
     def test_legacy_preview_and_pending_repair_rebuild_from_job_frames(self):
         job = self.job("j1", "first", (0, 0, 255))
         legacy = job.to_storage()

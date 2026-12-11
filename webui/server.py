@@ -133,8 +133,8 @@ UPLOAD_ROOT = osp.join(_REPO_ROOT, "videos")
 _UPLOAD_LOCK = threading.Lock()
 # Mask preview / accept layout (mirrors check_generated_masks.py, but the
 # generated frames stay in generated_mask_videos/ until Accept is pressed):
-#   generated mask frames : <repo>/generated_mask_videos/.jobs/<artifact_id>/frames/*.png
-#   preview mp4           : <repo>/generated_mask_videos/.jobs/<artifact_id>/preview.mp4
+#   generated mask frames : <repo>/generated_mask_videos/.jobs/<video_name>_<artifact_id>/frames/*.png
+#   preview mp4           : <repo>/generated_mask_videos/.jobs/<video_name>_<artifact_id>/preview.mp4
 #   accepted frames       : <repo>/videos/<garment>/<video_stem>/*.png
 MASK_PNG_ROOT = osp.join(_REPO_ROOT, "generated_mask_videos")
 VIDEOS_DEST_ROOT = osp.join(_REPO_ROOT, "videos")
@@ -1706,6 +1706,7 @@ class SegJob:
         self.preview_needs_regen = False
         self.accepted = False
         self.artifact_id = uuid4().hex
+        self._preview_dir_override = None
         self.repair_storage_key = self.artifact_id
         # Frame repair state (finished jobs only): re-track a flawed frame
         # range seeded from an adjacent frame's mask. Repaired frames are
@@ -1736,7 +1737,15 @@ class SegJob:
         return osp.splitext(osp.basename(self.video_path))[0]
 
     def preview_dir(self):
-        return osp.join(MASK_PNG_ROOT, ".jobs", self.artifact_id)
+        if self._preview_dir_override is not None:
+            return self._preview_dir_override
+        video_name = self.mask_name()
+        suffix = f"_{self.artifact_id}"
+        # Leave room for the task ID when the source name is near NAME_MAX.
+        max_name_bytes = 255 - len(os.fsencode(suffix))
+        while len(os.fsencode(video_name)) > max_name_bytes:
+            video_name = video_name[:-1]
+        return osp.join(MASK_PNG_ROOT, ".jobs", video_name + suffix)
 
     def preview_png_dir(self):
         """Where Preview generates the rgba mask frames (before Accept)."""
@@ -2062,6 +2071,16 @@ class SegmentationQueue:
                 job.finished_at = time.time()
             if job.status not in ("done", "error", "cancelled"):
                 continue
+            if job.status == "done":
+                previous_dir = osp.join(MASK_PNG_ROOT, ".jobs", job.artifact_id)
+                preview_dir = job.preview_dir()
+                if osp.isdir(previous_dir) and not osp.lexists(preview_dir):
+                    try:
+                        os.rename(previous_dir, preview_dir)
+                    except OSError as err:
+                        if osp.isdir(previous_dir) and not osp.isdir(preview_dir):
+                            job._preview_dir_override = previous_dir
+                            print(f"Could not rename preview directory for {job.job_id}: {err}")
             restored.append(job)
             if job.status == "done" and "accepted" not in d:
                 legacy_acceptance.append(job)
@@ -4574,7 +4593,7 @@ def main():
     print(f"  Uploaded video folders go to: {UPLOAD_ROOT}/<folder_name>/")
     print(f"  Segmentation results go to: <repo_root>/saved_images/run_video/<video_stem>/")
     print(f"  Finished segmentation jobs persist in: {JOB_HISTORY_FILE}")
-    print(f"  Mask previews: {MASK_PNG_ROOT}/.jobs/<artifact_id>/frames/ and preview.mp4")
+    print(f"  Mask previews: {MASK_PNG_ROOT}/.jobs/<video_name>_<artifact_id>/frames/ and preview.mp4")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

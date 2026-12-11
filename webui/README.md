@@ -208,8 +208,10 @@ Each finished job card has three buttons on the bottom right:
 - **Preview** — generates the mask preview video (the `check_generated_masks.py`
   flow: extract the job's tar files, merge multiple object masks into rgba
   png frames, encode a white-background mp4). The frames are kept in
-  `./generated_mask_videos/.jobs/<artifact_id>/frames/` until Accept, and the
-  video is `preview.mp4` in the same job directory. While
+  `./generated_mask_videos/.jobs/<video_name>_<artifact_id>/frames/` until
+  Accept, and the video is `preview.mp4` in the same job directory.
+  The video name excludes the file extension. At startup the server renames
+  existing job directories that used only the artifact ID. While
   generating, the button shows a circular progress ring; when done it becomes
   a play button, and pressing it again opens a video dialog (seekable
   progress bar, X in the top-right corner; the video just stops when finished,
@@ -261,7 +263,7 @@ Each finished job card has three buttons on the bottom right:
   for the whole repair). Repaired frames are staged under
   `./generated_mask_videos/.repair_staging/<artifact_id>/clipNN/` and each clip is
   encoded into its own short preview
-  `./generated_mask_videos/.jobs/<artifact_id>/repair-NN.mp4` — exactly the
+  `./generated_mask_videos/.jobs/<video_name>_<artifact_id>/repair-NN.mp4` — exactly the
   selected A/D frame range (no context frames); the untouched full video is
   the normal mask preview.
   **The original result files are not touched until you decide**. After the
